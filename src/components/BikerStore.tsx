@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { 
   ShoppingBag, 
   ShoppingCart, 
@@ -2519,13 +2519,10 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     setTimeout(() => setCopiedBankField(null), 2000);
   };
 
-  // Handle receipt image upload and client-side compression
-  const handleReceiptFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  // Process receipt image from file explorer or clipboard paste (Ctrl+V)
+  const processReceiptFile = useCallback(async (file: File, fallbackName?: string) => {
     if (!file.type.startsWith('image/')) {
-      setOrderFormError("Por favor selecciona un archivo de imagen válido (JPG, PNG o WEBP).");
+      setOrderFormError("Por favor selecciona o pega una imagen válida (JPG, PNG o WEBP).");
       return;
     }
 
@@ -2534,14 +2531,75 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     try {
       const res = await compressAndResizeImage(file, 1200, 1200, 0.82);
       setComprobanteUrl(res.dataUrl);
-      setComprobanteFileName(file.name);
+      const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+      const resolvedName = file.name && file.name.trim().length > 0
+        ? file.name
+        : (fallbackName || `comprobante_pegado.${ext}`);
+      setComprobanteFileName(resolvedName);
     } catch (err) {
       console.error("Error compressing receipt image:", err);
       setOrderFormError("No se pudo cargar la imagen del comprobante. Intenta con otra foto.");
     } finally {
       setIsUploadingReceipt(false);
     }
+  }, []);
+
+  // Handle receipt image upload from file explorer
+  const handleReceiptFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await processReceiptFile(file);
+    e.target.value = '';
   };
+
+  // Detect Ctrl+V / Cmd+V image paste when receipt upload step is active
+  useEffect(() => {
+    const canPasteReceipt =
+      isCheckoutOpen &&
+      !completedOrder &&
+      checkoutStep === 2 &&
+      tipoConfirmacion === 'comprobante' &&
+      metodoPago.toLowerCase() !== 'pago en tienda';
+
+    if (!canPasteReceipt) return;
+
+    const handleWindowPaste = (e: ClipboardEvent) => {
+      if (isUploadingReceipt) return;
+      const clipboardData = e.clipboardData;
+      if (!clipboardData) return;
+
+      let pastedImageFile: File | null = null;
+
+      if (clipboardData.items && clipboardData.items.length > 0) {
+        for (let i = 0; i < clipboardData.items.length; i++) {
+          const item = clipboardData.items[i];
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            pastedImageFile = item.getAsFile();
+            if (pastedImageFile) break;
+          }
+        }
+      }
+
+      if (!pastedImageFile && clipboardData.files && clipboardData.files.length > 0) {
+        for (let i = 0; i < clipboardData.files.length; i++) {
+          const file = clipboardData.files[i];
+          if (file.type.startsWith('image/')) {
+            pastedImageFile = file;
+            break;
+          }
+        }
+      }
+
+      if (pastedImageFile) {
+        e.preventDefault();
+        const ext = pastedImageFile.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+        void processReceiptFile(pastedImageFile, `comprobante_pegado.${ext}`);
+      }
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, [isCheckoutOpen, completedOrder, checkoutStep, tipoConfirmacion, metodoPago, isUploadingReceipt, processReceiptFile]);
 
   // Submit Order to Firestore
   const handleSubmitOrder = async (e: React.FormEvent) => {
@@ -5091,7 +5149,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                         <span className="text-[10px] text-gray-400 font-normal">Requerido</span>
                       </label>
 
-                      {comprobanteUrl ? (
+                      {comprobanteUrl && !isUploadingReceipt ? (
                         <div className="bg-gray-50 border border-gray-200 rounded-lg p-2 px-3 flex items-center justify-between gap-2 shadow-2xs">
                           <div className="flex items-center gap-2 overflow-hidden">
                             <img
@@ -5139,13 +5197,18 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                                 <div className="w-7 h-7 rounded-md bg-white border border-gray-200 text-[#111111] flex items-center justify-center group-hover:scale-105 transition-transform shrink-0 shadow-2xs">
                                   <Upload size={13} />
                                 </div>
-                                <span className="text-xs font-medium text-[#111111] truncate">
-                                  Toca para subir captura o foto
-                                </span>
+                                <div className="min-w-0">
+                                  <span className="text-xs font-medium text-[#111111] block truncate">
+                                    Toca para subir o pega con Ctrl+V
+                                  </span>
+                                  <span className="text-[10px] text-gray-400 font-normal block truncate">
+                                    Captura de pantalla o archivo (PNG / JPG)
+                                  </span>
+                                </div>
                               </div>
-                              <span className="text-[10px] text-gray-400 font-normal shrink-0">
-                                PNG / JPG
-                              </span>
+                              <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono font-medium text-gray-500 bg-white border border-gray-200 rounded shrink-0 shadow-2xs">
+                                Ctrl+V
+                              </kbd>
                             </div>
                           )}
                         </label>
