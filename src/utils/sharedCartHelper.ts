@@ -1,5 +1,6 @@
 import { CartItem, Producto } from '../types';
 import { findProductBySlugOrId, getProductSlug } from './slugHelper';
+import { getProductPriceInfo } from './priceHelper';
 
 export interface SharedCartItemPayload {
   id: string;
@@ -16,6 +17,89 @@ export interface SharedCartPayload {
   agency?: 'MRW' | 'Zoom' | 'Tealca' | 'Domesa';
   items: SharedCartItemPayload[];
   createdAt?: string;
+}
+
+/**
+ * Construye un CartItem real y consistente con handleAddToCart:
+ * - Aplica precio de oferta vigente si existe (precio_oferta_usd)
+ * - Conserva el nombre claro de variante o kit
+ */
+function buildHydratedCartItem(found: Producto, qty: number): CartItem {
+  const safeQty = Math.max(1, qty);
+  const priceInfo = getProductPriceInfo(found);
+  const isKit = Boolean(found.es_kit || found.variante_nombre?.toLowerCase() === 'kit');
+  const unitPrice = isKit
+    ? (priceInfo.effectivePriceUSD || Number(found.grupo_kit_precio || 0))
+    : priceInfo.effectivePriceUSD;
+
+  let displayProduct: Producto = found;
+  if (isKit) {
+    displayProduct = {
+      ...found,
+      nombre: found.nombre.toLowerCase().includes('(kit)')
+        ? found.nombre
+        : `${found.grupo_nombre || found.nombre} (Kit)`,
+      es_kit: true,
+    };
+  } else if (
+    found.grupo_nombre &&
+    found.variante_nombre &&
+    !found.nombre.toLowerCase().includes(found.variante_nombre.toLowerCase())
+  ) {
+    displayProduct = {
+      ...found,
+      nombre: `${found.grupo_nombre} (${found.variante_nombre})`,
+    };
+  }
+
+  return {
+    product: displayProduct,
+    quantity: safeQty,
+    precio_unitario: unitPrice,
+    subtotal: Number((unitPrice * safeQty).toFixed(2)),
+  };
+}
+
+/**
+ * Resuelve un producto por ID, SKU, Slug o ID sintético de Kit (`<grupo>-kit-opc`)
+ */
+function resolveProductForSharedCart(availableProducts: Producto[], cleanId: string): Producto | undefined {
+  if (!cleanId || availableProducts.length === 0) return undefined;
+
+  const direct = findProductBySlugOrId(availableProducts, cleanId);
+  if (direct) return direct;
+
+  // Fallback para variantes virtuales de kit generadas como "<grupo_id>-kit-opc"
+  if (cleanId.toLowerCase().endsWith('-kit-opc')) {
+    const baseKey = cleanId.slice(0, -'-kit-opc'.length).trim();
+    if (baseKey) {
+      const lowerBase = baseKey.toLowerCase();
+      const groupMatch = availableProducts.find(
+        p => (p.grupo_id && String(p.grupo_id).toLowerCase() === lowerBase) ||
+             (p.id && String(p.id).toLowerCase() === lowerBase)
+      );
+      if (groupMatch) {
+        const kitPrice = Number(groupMatch.grupo_kit_precio || groupMatch.precio_venta_ref || groupMatch.precio_mayor || 0);
+        const kitImage = groupMatch.grupo_kit_imagen || groupMatch.imagen_portada || groupMatch.imagen_url || '';
+        const kitNombre = groupMatch.grupo_kit_nombre || groupMatch.kit_nombre || 'Kit';
+        return {
+          ...groupMatch,
+          id: cleanId,
+          es_kit: true,
+          variante_nombre: kitNombre,
+          nombre: groupMatch.grupo_nombre ? `${groupMatch.grupo_nombre} (${kitNombre})` : `${groupMatch.nombre} (Kit)`,
+          precio_venta_ref: kitPrice,
+          precio_mayor: kitPrice,
+          grupo_kit_precio: kitPrice,
+          imagen_url: kitImage || groupMatch.imagen_url,
+          variante_imagen_miniatura: kitImage || groupMatch.variante_imagen_miniatura,
+          variante_imagen_hd: kitImage || groupMatch.variante_imagen_hd,
+        };
+      }
+    }
+  }
+
+  return undefined;
 }
 
 /**
@@ -53,7 +137,8 @@ export function buildShortSharedCartQuery(
 
 /**
  * Decodifica el parámetro compacto 'c' (ej: psyduck:1,mandaloriano:2)
- * y resuelve los productos correspondientes contra el catálogo.
+ * y resuelve los productos correspondientes contra el catálogo cargado.
+ * Nunca genera stubs ficticios de $0 si el catálogo aún no se ha cargado.
  */
 export function parseShortCartQuery(
   cParam: string,
@@ -65,6 +150,7 @@ export function parseShortCartQuery(
   items: CartItem[];
 } | null {
   if (!cParam || typeof cParam !== 'string') return null;
+  if (!Array.isArray(availableProducts) || availableProducts.length === 0) return null;
 
   const cleanD = (dParam || '').toLowerCase().trim();
   const isTienda = cleanD === 'tienda' || cleanD === 'retiro';
@@ -81,38 +167,10 @@ export function parseShortCartQuery(
     const cleanId = rawId.trim();
     const qty = Math.max(1, parseInt(rawQty || '1', 10) || 1);
 
-    // Buscar en el catálogo en memoria por ID, SKU o Slug tolerante
-    const found = findProductBySlugOrId(availableProducts, cleanId);
+    // Buscar en el catálogo cargado por ID, SKU, Slug o Kit virtual
+    const found = resolveProductForSharedCart(availableProducts, cleanId);
     if (found) {
-      const price = Number(found.precio_venta_ref || found.precio_mayor || 0);
-      hydrated.push({
-        product: found,
-        quantity: qty,
-        precio_unitario: price,
-        subtotal: Number((price * qty).toFixed(2)),
-      });
-    } else {
-      // Stub seguro temporal si aún no se ha cargado el catálogo completo
-      const stub: Producto = {
-        id: cleanId,
-        sku: cleanId,
-        nombre: 'Accesorio Biker',
-        precio_venta_ref: 0,
-        precio_mayor: 0,
-        stock_disponible: 99,
-        peso_g: 0,
-        precio_rmb: 0,
-        costo_landed_aereo: 0,
-        costo_landed_barco: 0,
-        userId: '',
-        createdAt: new Date().toISOString(),
-      };
-      hydrated.push({
-        product: stub,
-        quantity: qty,
-        precio_unitario: 0,
-        subtotal: 0,
-      });
+      hydrated.push(buildHydratedCartItem(found, qty));
     }
   }
 
@@ -209,38 +267,33 @@ export function hydrateSharedCart(
   availableProducts: Producto[]
 ): CartItem[] {
   if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) return [];
+  if (!Array.isArray(availableProducts) || availableProducts.length === 0) return [];
 
   const hydrated: CartItem[] = [];
 
   for (const item of payload.items) {
     const qty = Math.max(1, Number(item.qty) || 1);
     
-    // Buscar en productos disponibles por ID, SKU o Slug
+    // Buscar en productos disponibles por ID, SKU, Slug o Kit virtual
     let found = availableProducts.find(p => String(p.id).toLowerCase() === String(item.id).toLowerCase());
     if (!found && item.sku) {
       found = availableProducts.find(p => String(p.sku).toLowerCase() === String(item.sku).toLowerCase());
     }
+    if (!found && item.id) {
+      found = resolveProductForSharedCart(availableProducts, item.id);
+    }
     if (!found && item.name) {
       found = findProductBySlugOrId(availableProducts, item.name);
     }
-    if (!found && item.id) {
-      found = findProductBySlugOrId(availableProducts, item.id);
-    }
 
     if (found) {
-      const price = Number(found.precio_venta_ref || found.precio_mayor || item.price || 0);
-      hydrated.push({
-        product: found,
-        quantity: qty,
-        precio_unitario: price,
-        subtotal: Number((price * qty).toFixed(2)),
-      });
-    } else {
-      const price = Number(item.price || 0);
+      hydrated.push(buildHydratedCartItem(found, qty));
+    } else if (item.name && Number(item.price) > 0) {
+      const price = Number(item.price);
       const stub: Producto = {
         id: item.id || `shared-${Date.now()}`,
         sku: item.sku || '',
-        nombre: item.name || 'Accesorio para moto',
+        nombre: item.name,
         precio_venta_ref: price,
         precio_mayor: price,
         stock_disponible: 99,
@@ -277,6 +330,7 @@ export function parseQueryCart(
   availableProducts: Producto[]
 ): { delivery: 'envio' | 'retiro'; items: CartItem[] } | null {
   if (!itemsQuery || typeof itemsQuery !== 'string') return null;
+  if (!Array.isArray(availableProducts) || availableProducts.length === 0) return null;
 
   const cleanDelivery = (deliveryQuery || '').toLowerCase();
   const delivery: 'envio' | 'retiro' = 
@@ -291,18 +345,13 @@ export function parseQueryCart(
     const qty = Math.max(1, parseInt(qtyStr || '1', 10) || 1);
     const cleanId = identifier.trim();
 
-    const found = findProductBySlugOrId(availableProducts, cleanId);
+    const found = resolveProductForSharedCart(availableProducts, cleanId);
     if (found) {
-      const price = Number(found.precio_venta_ref || found.precio_mayor || 0);
-      hydrated.push({
-        product: found,
-        quantity: qty,
-        precio_unitario: price,
-        subtotal: Number((price * qty).toFixed(2)),
-      });
+      hydrated.push(buildHydratedCartItem(found, qty));
     }
   }
 
   if (hydrated.length === 0) return null;
   return { delivery, items: hydrated };
 }
+

@@ -722,6 +722,30 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
   // Smart Sticky Header: desaparece al scrollear hacia abajo, reaparece de inmediato al subir
   const [isHeaderVisible, setIsHeaderVisible] = useState(true);
   const lastScrollYRef = useRef(0);
+  const storeRootRef = useRef<HTMLDivElement | null>(null);
+  const headerContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const headerEl = headerContainerRef.current;
+    const rootEl = storeRootRef.current;
+    if (!headerEl || !rootEl) return;
+
+    const syncHeaderHeight = () => {
+      const measuredHeight = headerEl.offsetHeight || Math.round(headerEl.getBoundingClientRect().height);
+      if (measuredHeight > 0) {
+        rootEl.style.setProperty('--store-header-h', `${measuredHeight}px`);
+      }
+    };
+
+    syncHeaderHeight();
+    const observer = new ResizeObserver(syncHeaderHeight);
+    observer.observe(headerEl);
+    window.addEventListener('resize', syncHeaderHeight, { passive: true });
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', syncHeaderHeight);
+    };
+  }, []);
 
   useEffect(() => {
     const handleScroll = () => {
@@ -1326,6 +1350,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
   const [showShareToast, setShowShareToast] = useState(false);
   const shareToastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const hasCheckedInitialUrlRef = useRef(false);
+  const hasHydratedSharedCartRef = useRef(false);
 
   // Save cart to localStorage
   useEffect(() => {
@@ -2323,13 +2348,38 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     return () => window.removeEventListener('popstate', handlePopState);
   }, [quickViewProduct, sourceProducts, categories, catalogItems]);
 
+  // Catálogo unificado para hidratación (incluye productos de Firestore + variantes virtuales de kits)
+  const allHydrationProducts = useMemo(() => {
+    if (sourceProducts.length === 0) return [];
+    const map = new Map<string, Producto>();
+    for (const p of sourceProducts) {
+      if (p?.id) map.set(p.id, p);
+    }
+    for (const item of catalogItems) {
+      if (item.kitVariant?.id && !map.has(item.kitVariant.id)) {
+        map.set(item.kitVariant.id, item.kitVariant);
+      }
+      for (const v of item.variants) {
+        if (v?.id && !map.has(v.id)) {
+          map.set(v.id, v);
+        }
+      }
+    }
+    return Array.from(map.values());
+  }, [sourceProducts, catalogItems]);
+
   // Detección y Carga de Carrito Compartido / Enlace de Pago Directo (?c=... o legacy ?shared_cart=... o ?items=...)
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    if (hasHydratedSharedCartRef.current) return;
+    // Esperar a que los productos reales de Firestore hayan cargado antes de hidratar o limpiar la URL
+    if (allHydrationProducts.length === 0) return;
+
     try {
       const params = new URLSearchParams(window.location.search);
       const shortCartParam = params.get('c');
-      const legacySharedCartParam = params.get('shared_cart') || params.get('cart');
+      const rawCartParam = params.get('cart');
+      const legacySharedCartParam = params.get('shared_cart') || (rawCartParam && rawCartParam !== 'true' && rawCartParam !== '1' ? rawCartParam : null);
       const legacyItemsParam = params.get('items');
       const deliveryParam = (params.get('d') || params.get('delivery') || '').toLowerCase().trim();
 
@@ -2341,7 +2391,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
 
       // 1. Prioridad: Formato nuevo ultra-compacto (?c=ID1:QTY,ID2:QTY&d=TIPO)
       if (shortCartParam) {
-        const parsed = parseShortCartQuery(shortCartParam, deliveryParam, sourceProducts);
+        const parsed = parseShortCartQuery(shortCartParam, deliveryParam, allHydrationProducts);
         if (parsed && parsed.items.length > 0) {
           delivery = parsed.delivery;
           selectedAgency = parsed.agency;
@@ -2353,12 +2403,12 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         const decoded = decodeSharedCart(legacySharedCartParam);
         if (decoded && decoded.items.length > 0) {
           delivery = (deliveryParam as 'envio' | 'retiro') || decoded.delivery || 'envio';
-          hydrated = hydrateSharedCart(decoded, sourceProducts);
+          hydrated = hydrateSharedCart(decoded, allHydrationProducts);
         }
       } 
       // 3. Soporte para formato ?items=...
       else if (legacyItemsParam) {
-        const parsed = parseQueryCart(legacyItemsParam, deliveryParam, sourceProducts);
+        const parsed = parseQueryCart(legacyItemsParam, deliveryParam, allHydrationProducts);
         if (parsed && parsed.items.length > 0) {
           delivery = parsed.delivery;
           hydrated = parsed.items;
@@ -2366,6 +2416,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       }
 
       if (hydrated.length > 0) {
+        hasHydratedSharedCartRef.current = true;
         hasCheckedInitialUrlRef.current = true;
         setCart(hydrated);
         try {
@@ -2404,7 +2455,36 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     } catch (err) {
       console.warn("Error hydrating shared cart from URL:", err);
     }
-  }, [sourceProducts, availablePaymentMethods]);
+  }, [allHydrationProducts, availablePaymentMethods]);
+
+  // Reparación automática si el carrito guardado en localStorage contenía ítems genéricos en $0.00 de una carga previa
+  useEffect(() => {
+    if (allHydrationProducts.length === 0) return;
+    setCart((prevCart) => {
+      const hasCorruptStub = prevCart.some(
+        (it) =>
+          (Number(it.precio_unitario) || 0) <= 0 &&
+          (it.product?.nombre === 'Accesorio Biker' || it.product?.nombre === 'Accesorio para moto')
+      );
+      if (!hasCorruptStub) return prevCart;
+
+      const repaired: CartItem[] = [];
+      for (const it of prevCart) {
+        const isStub =
+          (Number(it.precio_unitario) || 0) <= 0 &&
+          (it.product?.nombre === 'Accesorio Biker' || it.product?.nombre === 'Accesorio para moto');
+        if (!isStub) {
+          repaired.push(it);
+          continue;
+        }
+        const parsed = parseShortCartQuery(`${it.product.id}:${it.quantity}`, null, allHydrationProducts);
+        if (parsed && parsed.items.length > 0) {
+          repaired.push(parsed.items[0]);
+        }
+      }
+      return repaired;
+    });
+  }, [allHydrationProducts]);
 
   // Deep linking: Carga inicial directa de la página (/producto/[slug], /categoria/[slug] o ?p=ID)
   useEffect(() => {
@@ -2954,11 +3034,15 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-white text-[#111111] font-sans selection:bg-[#FFC107] selection:text-black pb-[max(2rem,env(safe-area-inset-bottom))] pt-[94px] md:pt-[138px]">
+    <div
+      ref={storeRootRef}
+      className="min-h-screen bg-white text-[#111111] font-sans selection:bg-[#FFC107] selection:text-black pb-[max(2rem,env(safe-area-inset-bottom))] pt-[var(--store-header-h,94px)] md:pt-[var(--store-header-h,164px)]"
+    >
       {/* ========================================================= */}
       {/* SMART STICKY HEADER (UNIFICADO EN NEGRO PURO #000000)      */}
       {/* ========================================================= */}
-      <div 
+      <div
+        ref={headerContainerRef}
         className={`fixed top-0 left-0 right-0 z-40 transition-transform duration-300 ease-in-out bg-[#000000] ${
           isHeaderVisible ? 'translate-y-0' : 'translate-y-0 md:-translate-y-full'
         }`}
@@ -3474,9 +3558,15 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         </header>
       </div>
 
-      <main className="max-w-[1720px] mx-auto px-2 sm:px-3 md:px-4 lg:px-5 pt-1 sm:pt-2 pb-6 sm:pb-8 space-y-2.5">
-        {/* ACTIVE FILTERS & SORTING ROW (MINIMALISTA, SIN BORDES DIVISORES NI TÍTULO REDUNDANTE) */}
-        <div className="flex items-center justify-between flex-wrap gap-2 pb-1">
+      {/* ACTIVE FILTERS & SORTING ROW (SIEMPRE VISIBLE DEBAJO DEL HEADER O ANCLADO ARRIBA AL OCULTARSE) */}
+      <div
+        className={`sticky z-30 bg-white/95 backdrop-blur-sm border-b border-gray-100 transition-[top] duration-300 ease-in-out ${
+          isHeaderVisible
+            ? 'top-[var(--store-header-h,94px)] md:top-[var(--store-header-h,164px)]'
+            : 'top-[var(--store-header-h,94px)] md:top-0'
+        }`}
+      >
+        <div className="max-w-[1720px] mx-auto px-2 sm:px-3 md:px-4 lg:px-5 py-1.5 sm:py-2 flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2 flex-wrap">
             {!searchQuery && selectedCategory !== 'all' && (
               <span className="text-xs font-normal bg-gray-100 text-gray-800 px-2.5 py-0.5 rounded-full flex items-center gap-1.5">
@@ -3536,6 +3626,9 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      <main className="max-w-[1720px] mx-auto px-2 sm:px-3 md:px-4 lg:px-5 pt-2 sm:pt-2.5 pb-6 sm:pb-8 space-y-2.5">
 
         {/* PRODUCTS GRID (ESTILO DE ALTA DENSIDAD SHEIN: 5-6 COLUMNAS, TARJETAS PLANAS Y FOTO EDGE-TO-EDGE) */}
         {isLoadingProducts && sourceProducts.length === 0 ? (
