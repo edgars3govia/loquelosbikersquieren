@@ -1,6 +1,6 @@
 import { CartItem, Producto } from '../types';
 import { findProductBySlugOrId, getProductSlug } from './slugHelper';
-import { getProductPriceInfo } from './priceHelper';
+import { getProductPriceInfo, isProductAvailableForWholesale } from './priceHelper';
 
 export interface SharedCartItemPayload {
   id: string;
@@ -21,16 +21,23 @@ export interface SharedCartPayload {
 
 /**
  * Construye un CartItem real y consistente con handleAddToCart:
- * - Aplica precio de oferta vigente si existe (precio_oferta_usd)
+ * - En Modo Mayorista: aplica precio_mayor
+ * - En Modo Detal: aplica precio de oferta vigente si existe (precio_oferta_usd)
  * - Conserva el nombre claro de variante o kit
  */
-function buildHydratedCartItem(found: Producto, qty: number): CartItem {
+function buildHydratedCartItem(
+  found: Producto,
+  qty: number,
+  isWholesaleMode: boolean = false
+): CartItem {
   const safeQty = Math.max(1, qty);
-  const priceInfo = getProductPriceInfo(found);
+  const priceInfo = getProductPriceInfo(found, isWholesaleMode);
   const isKit = Boolean(found.es_kit || found.variante_nombre?.toLowerCase() === 'kit');
-  const unitPrice = isKit
-    ? (priceInfo.effectivePriceUSD || Number(found.grupo_kit_precio || 0))
-    : priceInfo.effectivePriceUSD;
+  const unitPrice = isWholesaleMode
+    ? priceInfo.effectivePriceUSD
+    : isKit
+      ? (priceInfo.effectivePriceUSD || Number(found.grupo_kit_precio || 0))
+      : priceInfo.effectivePriceUSD;
 
   let displayProduct: Producto = found;
   if (isKit) {
@@ -143,7 +150,8 @@ export function buildShortSharedCartQuery(
 export function parseShortCartQuery(
   cParam: string,
   dParam?: string | null,
-  availableProducts: Producto[] = []
+  availableProducts: Producto[] = [],
+  isWholesaleMode: boolean = false
 ): {
   delivery: 'envio' | 'retiro';
   agency: 'MRW' | 'Zoom';
@@ -170,7 +178,11 @@ export function parseShortCartQuery(
     // Buscar en el catálogo cargado por ID, SKU, Slug o Kit virtual
     const found = resolveProductForSharedCart(availableProducts, cleanId);
     if (found) {
-      hydrated.push(buildHydratedCartItem(found, qty));
+      if (isWholesaleMode && !isProductAvailableForWholesale(found)) continue;
+      const built = buildHydratedCartItem(found, qty, isWholesaleMode);
+      if (built.precio_unitario > 0) {
+        hydrated.push(built);
+      }
     }
   }
 
@@ -264,7 +276,8 @@ export function decodeSharedCart(param: string): SharedCartPayload | null {
  */
 export function hydrateSharedCart(
   payload: SharedCartPayload,
-  availableProducts: Producto[]
+  availableProducts: Producto[],
+  isWholesaleMode: boolean = false
 ): CartItem[] {
   if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) return [];
   if (!Array.isArray(availableProducts) || availableProducts.length === 0) return [];
@@ -287,8 +300,12 @@ export function hydrateSharedCart(
     }
 
     if (found) {
-      hydrated.push(buildHydratedCartItem(found, qty));
-    } else if (item.name && Number(item.price) > 0) {
+      if (isWholesaleMode && !isProductAvailableForWholesale(found)) continue;
+      const built = buildHydratedCartItem(found, qty, isWholesaleMode);
+      if (built.precio_unitario > 0) {
+        hydrated.push(built);
+      }
+    } else if (!isWholesaleMode && item.name && Number(item.price) > 0) {
       const price = Number(item.price);
       const stub: Producto = {
         id: item.id || `shared-${Date.now()}`,
@@ -327,7 +344,8 @@ export function hydrateSharedCart(
 export function parseQueryCart(
   itemsQuery: string,
   deliveryQuery: string | null,
-  availableProducts: Producto[]
+  availableProducts: Producto[],
+  isWholesaleMode: boolean = false
 ): { delivery: 'envio' | 'retiro'; items: CartItem[] } | null {
   if (!itemsQuery || typeof itemsQuery !== 'string') return null;
   if (!Array.isArray(availableProducts) || availableProducts.length === 0) return null;
@@ -347,7 +365,11 @@ export function parseQueryCart(
 
     const found = resolveProductForSharedCart(availableProducts, cleanId);
     if (found) {
-      hydrated.push(buildHydratedCartItem(found, qty));
+      if (isWholesaleMode && !isProductAvailableForWholesale(found)) continue;
+      const built = buildHydratedCartItem(found, qty, isWholesaleMode);
+      if (built.precio_unitario > 0) {
+        hydrated.push(built);
+      }
     }
   }
 

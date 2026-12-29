@@ -88,7 +88,7 @@ import { ProductVariantsModal, isValidGroupId } from './ProductVariantsModal';
 import { DEFAULT_PAYMENT_METHODS } from '../constants/defaultPaymentMethods';
 import { fetchTasaOficialBCV, getCachedTasaBCV, DEFAULT_TASA_FALLBACK } from '../lib/tasaService';
 import { STORE_WHATSAPP_PHONE, STORE_WHATSAPP_DISPLAY, STORE_WHATSAPP_VIP_CHANNEL, getWhatsAppDirectUrl } from '../constants/whatsapp';
-import { getProductPriceInfo } from '../utils/priceHelper';
+import { getProductPriceInfo, isProductAvailableForWholesale, WHOLESALE_MIN_USD, WHOLESALE_STORAGE_KEY } from '../utils/priceHelper';
 import { FeaturedHomeSections } from './FeaturedHomeSections';
 
 /**
@@ -774,6 +774,36 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
   const [mobileExpandedCategory, setMobileExpandedCategory] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<'destacados' | 'precio_asc' | 'precio_desc' | 'nombre'>('destacados');
 
+  // Modo Mayorista oculto (?mayor=1 o /mayorista, persistido en sessionStorage durante la visita)
+  const [isWholesaleMode, setIsWholesaleMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const isUrlWholesale =
+        params.get('mayor') === '1' ||
+        window.location.pathname.toLowerCase().startsWith('/mayorista');
+      if (isUrlWholesale) {
+        sessionStorage.setItem(WHOLESALE_STORAGE_KEY, '1');
+        return true;
+      }
+      return sessionStorage.getItem(WHOLESALE_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleExitWholesaleMode = () => {
+    try {
+      sessionStorage.removeItem(WHOLESALE_STORAGE_KEY);
+      const url = new URL(window.location.href);
+      url.searchParams.delete('mayor');
+      const nextPath = url.pathname.toLowerCase().startsWith('/mayorista') ? '/' : url.pathname;
+      const searchStr = url.search ? url.search : '';
+      window.history.replaceState({}, document.title, nextPath + searchStr + url.hash);
+    } catch {}
+    setIsWholesaleMode(false);
+  };
+
   // Cart State (persisted in localStorage for customer convenience)
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
@@ -871,7 +901,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       // Formato plano ultracompacto: https://www.loquelosbikersquieren.com/?c=ID1:QTY,ID2:QTY&d=TIPO
       const shortQuery = buildShortSharedCartQuery(activeItems, deliveryMethod);
       const origin = 'https://www.loquelosbikersquieren.com';
-      const shareUrl = `${origin}/?${shortQuery}`;
+      const shareUrl = `${origin}/?${shortQuery}${isWholesaleMode ? '&mayor=1' : ''}`;
 
       if (navigator.clipboard && window.isSecureContext) {
         await navigator.clipboard.writeText(shareUrl);
@@ -1062,7 +1092,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       }
 
       // Despliegue de la tarjeta minimalista (Dropdown) con animación de entrada
-      const unitPrice = product.precio_venta_ref || product.precio_mayor || 0;
+      const unitPrice = getProductPriceInfo(product, isWholesaleMode).effectivePriceUSD;
       setIsDropdownClosing(false);
       setAddedHeaderDropdown({
         id: flyId,
@@ -1442,6 +1472,9 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       const stock = Number(p.stock_disponible ?? 0);
       if (isNaN(stock) || stock <= 0) return;
 
+      // En Modo Mayorista: solo considerar productos habilitados al mayor con precio_mayor > 0
+      if (isWholesaleMode && !isProductAvailableForWholesale(p)) return;
+
       const keys = getProductCategoryKeys(p);
       const names = getProductCategoryNames(p);
       keys.forEach((key, idx) => {
@@ -1456,7 +1489,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       });
     });
     return Array.from(catMap.values()).sort((a, b) => a.localeCompare(b));
-  }, [sourceProducts, hiddenCategories]);
+  }, [sourceProducts, hiddenCategories, isWholesaleMode]);
 
   // 3. EXTRACCIÓN DINÁMICA DE SUBCATEGORÍAS CON MINIATURAS VISUALES (useMemo)
   // Nota: Se excluye explícitamente cualquier subcategoría cuyo nombre coincida con la categoría general
@@ -1465,8 +1498,12 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     sourceProducts.forEach((p) => {
       const stock = Number(p.stock_disponible ?? 0);
       if (isNaN(stock) || stock <= 0) return;
-      const hasPrice = (p.precio_venta_ref && p.precio_venta_ref > 0) || (p.precio_mayor && p.precio_mayor > 0);
-      if (!hasPrice) return;
+      if (isWholesaleMode) {
+        if (!isProductAvailableForWholesale(p)) return;
+      } else {
+        const hasPrice = (p.precio_venta_ref && p.precio_venta_ref > 0) || (p.precio_mayor && p.precio_mayor > 0);
+        if (!hasPrice) return;
+      }
 
       // Extraer subcategorías tanto del campo string 'subcategoria' como de posibles arrays
       const candidates: string[] = [];
@@ -1547,7 +1584,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       }
     });
     return result;
-  }, [sourceProducts, hiddenCategories]);
+  }, [sourceProducts, hiddenCategories, isWholesaleMode]);
 
   // Filtered & Sorted Products
   const filteredProducts = useMemo(() => {
@@ -1556,9 +1593,14 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
 
     // 1. Filtrado base: productos con precio, con stock y categorías activas
     const baseProducts = sourceProducts.filter((p) => {
-      // Must have price
-      const hasPrice = (p.precio_venta_ref && p.precio_venta_ref > 0) || (p.precio_mayor && p.precio_mayor > 0);
-      if (!hasPrice) return false;
+      // En Modo Mayorista: aplica_mayor !== false y precio_mayor > 0
+      if (isWholesaleMode) {
+        if (!isProductAvailableForWholesale(p)) return false;
+      } else {
+        // Must have price (Modo detal normal)
+        const hasPrice = (p.precio_venta_ref && p.precio_venta_ref > 0) || (p.precio_mayor && p.precio_mayor > 0);
+        if (!hasPrice) return false;
+      }
 
       // Ocultar estrictamente productos agotados (stock <= 0 o no disponible)
       const stock = Number(p.stock_disponible ?? 0);
@@ -1651,8 +1693,8 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         }
 
         // Criterio secundario de orden
-        const priceA = a.product.precio_venta_ref || a.product.precio_mayor || 0;
-        const priceB = b.product.precio_venta_ref || b.product.precio_mayor || 0;
+        const priceA = getProductPriceInfo(a.product, isWholesaleMode).effectivePriceUSD;
+        const priceB = getProductPriceInfo(b.product, isWholesaleMode).effectivePriceUSD;
         if (sortBy === 'precio_asc') return priceA - priceB;
         if (sortBy === 'precio_desc') return priceB - priceA;
         if (sortBy === 'nombre') return (a.product.nombre || '').localeCompare(b.product.nombre || '');
@@ -1670,8 +1712,8 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     // 3. Ordenamiento normal cuando no hay búsqueda
     const result = [...baseProducts];
     result.sort((a, b) => {
-      const priceA = a.precio_venta_ref || a.precio_mayor || 0;
-      const priceB = b.precio_venta_ref || b.precio_mayor || 0;
+      const priceA = getProductPriceInfo(a, isWholesaleMode).effectivePriceUSD;
+      const priceB = getProductPriceInfo(b, isWholesaleMode).effectivePriceUSD;
       if (sortBy === 'precio_asc') return priceA - priceB;
       if (sortBy === 'precio_desc') return priceB - priceA;
       if (sortBy === 'nombre') return (a.nombre || '').localeCompare(b.nombre || '');
@@ -1684,7 +1726,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     });
 
     return result;
-  }, [sourceProducts, searchQuery, selectedCategory, selectedSubcategory, sortBy, hiddenCategories]);
+  }, [sourceProducts, searchQuery, selectedCategory, selectedSubcategory, sortBy, hiddenCategories, isWholesaleMode]);
 
   // Agrupación de artículos por grupo de variantes para la tienda e-commerce
   const catalogItems = useMemo(() => {
@@ -1693,6 +1735,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     // 1. Clasificar variantes por grupo_id desde sourceProducts para mantener integridad total de la agrupación
     // REGLA: Si grupo_id es null, undefined, "", "sin_grupo" o "default", NUNCA se agrupa.
     sourceProducts.forEach(p => {
+      if (isWholesaleMode && !isProductAvailableForWholesale(p)) return;
       if (isValidGroupId(p.grupo_id) && (Number(p.stock_disponible) || 0) > 0) {
         const gid = p.grupo_id!.trim();
         const list = groupMap.get(gid) || [];
@@ -1796,17 +1839,24 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
 
         if (hasKit) {
           // Cálculo del precio del Kit:
-          // 1. grupo_kit_precio de Firestore (si está definido y es > 0)
-          // 2. Si grupo_kit_precio viene vacío o en null/0, sumar precios de variantes individuales
-          const sumOfVariants = individualVariants.reduce((sum, v) => sum + (v.precio_venta_ref || v.precio_mayor || 0), 0);
-          const rawKitPrecio = Number(
-            coverProduct?.grupo_kit_precio ?? 
-            p.grupo_kit_precio ?? 
-            variants.find(v => Number(v.grupo_kit_precio) > 0)?.grupo_kit_precio ?? 
-            (kitVariant ? kitVariant.grupo_kit_precio : undefined) ?? 
+          // - En Modo Mayorista: usar precio_mayor del kit explícito o la suma de precio_mayor de variantes individuales
+          // - En Modo Detal: grupo_kit_precio de Firestore o suma de precios al detal de variantes individuales
+          const sumOfVariants = individualVariants.reduce(
+            (sum, v) => sum + getProductPriceInfo(v, isWholesaleMode).effectivePriceUSD,
             0
           );
-          const kitPrice = (rawKitPrecio > 0) ? rawKitPrecio : (sumOfVariants > 0 ? sumOfVariants : (coverProduct.precio_venta_ref || coverProduct.precio_mayor || 0));
+          const rawKitPrecio = isWholesaleMode
+            ? Number(kitVariant?.precio_mayor || 0)
+            : Number(
+                coverProduct?.grupo_kit_precio ?? 
+                p.grupo_kit_precio ?? 
+                variants.find(v => Number(v.grupo_kit_precio) > 0)?.grupo_kit_precio ?? 
+                (kitVariant ? kitVariant.grupo_kit_precio : undefined) ?? 
+                0
+              );
+          const kitPrice = (rawKitPrecio > 0)
+            ? rawKitPrecio
+            : (sumOfVariants > 0 ? sumOfVariants : getProductPriceInfo(coverProduct, isWholesaleMode).effectivePriceUSD);
           const kitComponentesIds = individualVariants.map(v => v.id);
 
           if (!kitVariant) {
@@ -1815,8 +1865,8 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
               ? Math.min(...individualVariants.map(v => Number(v.stock_disponible) || 0)) 
               : (Number(coverBase?.stock_disponible) || 0);
 
-            // Solo sintetizar la variante de Kit si tiene stock disponible
-            if (calculatedKitStock > 0) {
+            // Solo sintetizar la variante de Kit si tiene stock disponible y precio > 0
+            if (calculatedKitStock > 0 && kitPrice > 0) {
               kitVariant = {
                 ...coverBase,
                 id: `${p.grupo_id || coverBase.id}-kit-opc`,
@@ -1832,7 +1882,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                 imagen_url: kitImage,
                 variante_imagen_miniatura: kitImage,
                 variante_imagen_hd: kitImage,
-                precio_venta_ref: kitPrice,
+                precio_venta_ref: isWholesaleMode ? (coverBase.precio_venta_ref || kitPrice) : kitPrice,
                 precio_mayor: kitPrice,
                 stock_disponible: calculatedKitStock,
                 kit_componentes_ids: kitComponentesIds
@@ -1840,7 +1890,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
             }
           } else {
             // Asegurar propiedades de kit con foto unificada, PRECIO y NOMBRE ASIGNADO DEL KIT
-            if ((Number(kitVariant.stock_disponible) || 0) <= 0) {
+            if ((Number(kitVariant.stock_disponible) || 0) <= 0 || kitPrice <= 0) {
               kitVariant = null;
             } else {
               kitVariant = {
@@ -1855,7 +1905,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                 grupo_kit_precio: kitPrice,
                 variante_imagen_miniatura: kitImage || kitVariant.variante_imagen_miniatura || kitVariant.imagen_url,
                 imagen_url: kitImage || kitVariant.imagen_url,
-                precio_venta_ref: kitPrice,
+                precio_venta_ref: isWholesaleMode ? (kitVariant.precio_venta_ref || kitPrice) : kitPrice,
                 precio_mayor: kitPrice,
                 kit_componentes_ids: kitComponentesIds
               };
@@ -1903,9 +1953,9 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         const groupCoverImage = rawGroupCover ? formatDirectImageUrl(rawGroupCover) : '';
 
         const validPrices = allVariants
-          .map(v => getProductPriceInfo(v).effectivePriceUSD)
+          .map(v => getProductPriceInfo(v, isWholesaleMode).effectivePriceUSD)
           .filter(pr => pr > 0);
-        const coverPrice = getProductPriceInfo(cover).effectivePriceUSD;
+        const coverPrice = getProductPriceInfo(cover, isWholesaleMode).effectivePriceUSD;
         const priceMin = validPrices.length > 0 ? Math.min(...validPrices) : coverPrice;
         const priceMax = validPrices.length > 0 ? Math.max(...validPrices) : coverPrice;
         const totalStock = allVariants.reduce((sum, v) => sum + (Number(v.stock_disponible) || 0), 0);
@@ -1950,7 +2000,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         );
         const kitImage = p.grupo_kit_imagen || '';
         const kitNombre = p.grupo_kit_nombre || p.kit_nombre || (p as any).nombre_kit || 'Kit';
-        const price = getProductPriceInfo(p).effectivePriceUSD;
+        const price = getProductPriceInfo(p, isWholesaleMode).effectivePriceUSD;
         const rawSingleCover = p.imagen_portada || p.variante_imagen_hd || p.link || p.imagen_url || '';
         items.push({
           id: p.id,
@@ -1975,7 +2025,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     });
 
     return items;
-  }, [filteredProducts, sourceProducts, searchQuery]);
+  }, [filteredProducts, sourceProducts, searchQuery, isWholesaleMode]);
 
   // Cart Totals: Solo suma los productos con cantidad activa (> 0)
   const cartTotals = useMemo(() => {
@@ -1990,26 +2040,33 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     };
   }, [cart, tasaBCV]);
 
+  const wholesaleMissingUSD = Math.max(0, Number((WHOLESALE_MIN_USD - cartTotals.totalUSD).toFixed(2)));
+  const isWholesaleMinimumMet = !isWholesaleMode || cartTotals.totalUSD >= WHOLESALE_MIN_USD;
+  const wholesaleProgressPct = Math.min(100, Math.max(0, (cartTotals.totalUSD / WHOLESALE_MIN_USD) * 100));
+
   // Add to cart con soporte de feedback espacial Fly-to-Cart hacia el Header
   const handleAddToCart = (
     product: Producto, 
     qty: number = 1,
     sourceElement?: HTMLElement | null
   ) => {
-    const priceInfo = getProductPriceInfo(product);
+    if (isWholesaleMode && !product.es_kit && !isProductAvailableForWholesale(product)) return;
+    const priceInfo = getProductPriceInfo(product, isWholesaleMode);
     let unitPrice = priceInfo.effectivePriceUSD;
     const isKit = Boolean(product.es_kit || product.variante_nombre?.toLowerCase() === 'kit');
 
     let displayProduct = product;
     if (isKit) {
       // Si es un kit, asegurarse de que el precio unitario sea el precio total del Kit
-      let kitPrice = priceInfo.effectivePriceUSD || product.grupo_kit_precio || 0;
+      let kitPrice = isWholesaleMode
+        ? (priceInfo.effectivePriceUSD || Number(product.precio_mayor || 0))
+        : (priceInfo.effectivePriceUSD || product.grupo_kit_precio || 0);
       let kitComponents: string[] = product.kit_componentes_ids || [];
 
       if (isValidGroupId(product.grupo_id)) {
         const groupItem = catalogItems.find(it => it.groupId === product.grupo_id || it.id === product.grupo_id);
         if (groupItem) {
-          const kitVarPrice = groupItem.kitVariant ? getProductPriceInfo(groupItem.kitVariant).effectivePriceUSD : 0;
+          const kitVarPrice = groupItem.kitVariant ? getProductPriceInfo(groupItem.kitVariant, isWholesaleMode).effectivePriceUSD : 0;
           if (!kitPrice || kitPrice <= 0 || (kitVarPrice > 0 && kitPrice < kitVarPrice)) {
             kitPrice = kitVarPrice || groupItem.priceMax || kitPrice;
           }
@@ -2029,9 +2086,9 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
           ? product.nombre 
           : `${product.grupo_nombre || product.nombre} (Kit)`,
         es_kit: true,
-        precio_venta_ref: unitPrice,
+        precio_venta_ref: isWholesaleMode ? (product.precio_venta_ref || unitPrice) : unitPrice,
         precio_mayor: unitPrice,
-        grupo_kit_precio: unitPrice,
+        grupo_kit_precio: isWholesaleMode ? (product.grupo_kit_precio || unitPrice) : unitPrice,
         kit_componentes_ids: kitComponents
       };
     } else if (product.grupo_nombre && product.variante_nombre) {
@@ -2087,7 +2144,12 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
 
   // Buy now (add to cart & open checkout immediately)
   const handleBuyNow = (product: Producto) => {
+    const unitPrice = getProductPriceInfo(product, isWholesaleMode).effectivePriceUSD;
     handleAddToCart(product, 1);
+    if (isWholesaleMode && (cartTotals.totalUSD + unitPrice) < WHOLESALE_MIN_USD) {
+      setIsCartOpen(true);
+      return;
+    }
     setIsCartOpen(false);
     setCheckoutStep(1);
     setIsCheckoutOpen(true);
@@ -2100,7 +2162,8 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     setCart((prevCart) => {
       let updatedCart = [...prevCart];
       for (const prod of comboProducts) {
-        const unitPrice = getProductPriceInfo(prod).effectivePriceUSD;
+        if (isWholesaleMode && !isProductAvailableForWholesale(prod)) continue;
+        const unitPrice = getProductPriceInfo(prod, isWholesaleMode).effectivePriceUSD;
         if (unitPrice <= 0) continue;
 
         const existingIdx = updatedCart.findIndex((it) => it.product.id === prod.id);
@@ -2150,6 +2213,10 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
   const handleProceedToCheckout = () => {
     const activeItems = cart.filter((item) => item.quantity > 0);
     if (activeItems.length === 0) return;
+    const activeSubtotal = activeItems.reduce((sum, item) => sum + (item.precio_unitario * item.quantity), 0);
+    if (isWholesaleMode && activeSubtotal < WHOLESALE_MIN_USD) {
+      return;
+    }
     setCart(activeItems);
     setIsCartOpen(false);
     setCheckoutStep(0);
@@ -2382,8 +2449,16 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       const legacySharedCartParam = params.get('shared_cart') || (rawCartParam && rawCartParam !== 'true' && rawCartParam !== '1' ? rawCartParam : null);
       const legacyItemsParam = params.get('items');
       const deliveryParam = (params.get('d') || params.get('delivery') || '').toLowerCase().trim();
+      const effectiveWholesale = isWholesaleMode || params.get('mayor') === '1';
 
       if (!shortCartParam && !legacySharedCartParam && !legacyItemsParam) return;
+
+      if (effectiveWholesale && !isWholesaleMode) {
+        try {
+          sessionStorage.setItem(WHOLESALE_STORAGE_KEY, '1');
+        } catch {}
+        setIsWholesaleMode(true);
+      }
 
       let hydrated: CartItem[] = [];
       let delivery: 'envio' | 'retiro' = 'envio';
@@ -2391,7 +2466,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
 
       // 1. Prioridad: Formato nuevo ultra-compacto (?c=ID1:QTY,ID2:QTY&d=TIPO)
       if (shortCartParam) {
-        const parsed = parseShortCartQuery(shortCartParam, deliveryParam, allHydrationProducts);
+        const parsed = parseShortCartQuery(shortCartParam, deliveryParam, allHydrationProducts, effectiveWholesale);
         if (parsed && parsed.items.length > 0) {
           delivery = parsed.delivery;
           selectedAgency = parsed.agency;
@@ -2403,12 +2478,12 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         const decoded = decodeSharedCart(legacySharedCartParam);
         if (decoded && decoded.items.length > 0) {
           delivery = (deliveryParam as 'envio' | 'retiro') || decoded.delivery || 'envio';
-          hydrated = hydrateSharedCart(decoded, allHydrationProducts);
+          hydrated = hydrateSharedCart(decoded, allHydrationProducts, effectiveWholesale);
         }
       } 
       // 3. Soporte para formato ?items=...
       else if (legacyItemsParam) {
-        const parsed = parseQueryCart(legacyItemsParam, deliveryParam, allHydrationProducts);
+        const parsed = parseQueryCart(legacyItemsParam, deliveryParam, allHydrationProducts, effectiveWholesale);
         if (parsed && parsed.items.length > 0) {
           delivery = parsed.delivery;
           hydrated = parsed.items;
@@ -2433,13 +2508,18 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
           setAgenciaSeleccionada(selectedAgency);
         }
 
-        // Abre directamente el modal de checkout en el Paso 2 (checkoutStep: 1)
-        // (Paso 2 de envío si es 'mrw'/'zoom' o datos de quien retira si es 'tienda')
-        setCheckoutStep(1);
-
-        setIsCartOpen(false);
-        setIsCheckoutOpen(true);
-        setIsOrderSummaryExpanded(true);
+        const hydratedTotal = hydrated.reduce((sum, it) => sum + (it.precio_unitario * it.quantity), 0);
+        if (effectiveWholesale && hydratedTotal < WHOLESALE_MIN_USD) {
+          setIsCheckoutOpen(false);
+          setIsCartOpen(true);
+        } else {
+          // Abre directamente el modal de checkout en el Paso 2 (checkoutStep: 1)
+          // (Paso 2 de envío si es 'mrw'/'zoom' o datos de quien retira si es 'tienda')
+          setCheckoutStep(1);
+          setIsCartOpen(false);
+          setIsCheckoutOpen(true);
+          setIsOrderSummaryExpanded(true);
+        }
 
         const toastMsg = delivery === 'retiro'
           ? "🛒 ¡Carrito recibido! Confirma tus datos para retirar en tienda."
@@ -2455,36 +2535,67 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     } catch (err) {
       console.warn("Error hydrating shared cart from URL:", err);
     }
-  }, [allHydrationProducts, availablePaymentMethods]);
+  }, [allHydrationProducts, availablePaymentMethods, isWholesaleMode]);
 
-  // Reparación automática si el carrito guardado en localStorage contenía ítems genéricos en $0.00 de una carga previa
+  // Sincronización de precios del carrito al cambiar entre Modo Detal y Modo Mayorista + reparación de stubs en $0.00
   useEffect(() => {
     if (allHydrationProducts.length === 0) return;
     setCart((prevCart) => {
-      const hasCorruptStub = prevCart.some(
-        (it) =>
-          (Number(it.precio_unitario) || 0) <= 0 &&
-          (it.product?.nombre === 'Accesorio Biker' || it.product?.nombre === 'Accesorio para moto')
-      );
-      if (!hasCorruptStub) return prevCart;
+      if (prevCart.length === 0) return prevCart;
+      let changed = false;
+      const updated: CartItem[] = [];
 
-      const repaired: CartItem[] = [];
       for (const it of prevCart) {
         const isStub =
           (Number(it.precio_unitario) || 0) <= 0 &&
           (it.product?.nombre === 'Accesorio Biker' || it.product?.nombre === 'Accesorio para moto');
-        if (!isStub) {
-          repaired.push(it);
+
+        if (isStub) {
+          changed = true;
+          const parsed = parseShortCartQuery(`${it.product.id}:${it.quantity}`, null, allHydrationProducts, isWholesaleMode);
+          if (parsed && parsed.items.length > 0) {
+            updated.push(parsed.items[0]);
+          }
           continue;
         }
-        const parsed = parseShortCartQuery(`${it.product.id}:${it.quantity}`, null, allHydrationProducts);
-        if (parsed && parsed.items.length > 0) {
-          repaired.push(parsed.items[0]);
+
+        const liveProduct = allHydrationProducts.find((p) => p.id === it.product.id);
+        if (!liveProduct) {
+          updated.push(it);
+          continue;
+        }
+
+        if (isWholesaleMode && !liveProduct.es_kit && !isProductAvailableForWholesale(liveProduct)) {
+          changed = true;
+          continue;
+        }
+
+        const expectedUnitPrice = getProductPriceInfo(liveProduct, isWholesaleMode).effectivePriceUSD;
+        if (expectedUnitPrice <= 0) {
+          changed = true;
+          continue;
+        }
+
+        const expectedSubtotal = Number((expectedUnitPrice * it.quantity).toFixed(2));
+        if (Math.abs((it.precio_unitario || 0) - expectedUnitPrice) > 0.001 || Math.abs((it.subtotal || 0) - expectedSubtotal) > 0.001) {
+          changed = true;
+          updated.push({
+            ...it,
+            product: {
+              ...liveProduct,
+              nombre: it.product.nombre || liveProduct.nombre,
+            },
+            precio_unitario: expectedUnitPrice,
+            subtotal: expectedSubtotal,
+          });
+        } else {
+          updated.push(it);
         }
       }
-      return repaired;
+
+      return changed ? updated : prevCart;
     });
-  }, [allHydrationProducts]);
+  }, [allHydrationProducts, isWholesaleMode]);
 
   // Deep linking: Carga inicial directa de la página (/producto/[slug], /categoria/[slug] o ?p=ID)
   useEffect(() => {
@@ -2691,6 +2802,12 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       setOrderFormError("Tu carrito está vacío o no contiene productos con cantidad válida.");
       return;
     }
+    if (isWholesaleMode && cartTotals.totalUSD < WHOLESALE_MIN_USD) {
+      setOrderFormError(
+        `Te faltan $${(WHOLESALE_MIN_USD - cartTotals.totalUSD).toFixed(2)} para alcanzar el mínimo de $${WHOLESALE_MIN_USD.toFixed(2)} USD al mayor.`
+      );
+      return;
+    }
     const isPickupInStore = metodoEntrega === 'retiro';
     const isStorePayment = metodoPago.toLowerCase() === 'pago en tienda';
 
@@ -2769,7 +2886,8 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         const incomePayload = {
           userId: 'tienda_online',
           date: new Date().toISOString(),
-          source: `Venta Tienda: ${removeAccents(clienteNombre.trim())}`,
+          source: `${isWholesaleMode ? 'Venta Tienda Mayorista' : 'Venta Tienda'}: ${removeAccents(clienteNombre.trim())}`,
+          es_mayorista: isWholesaleMode,
           totalUSD: Number((cartTotals.totalUSD || 0).toFixed(2)),
           totalBS: Number((cartTotals.totalBS || 0).toFixed(2)),
           exchangeRate: tasaBCV,
@@ -2875,6 +2993,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
           descontado_inventario: true,
           incomeTransactionId: incomeDocRef.id,
           confirmedAt: new Date().toISOString(),
+          es_mayorista: isWholesaleMode ? true : undefined,
           createdAt: new Date().toISOString()
         };
 
@@ -2912,6 +3031,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
           tipo_confirmacion: 'whatsapp_manual',
           pago_estado: 'pendiente_por_whatsapp',
           descontado_inventario: false,
+          es_mayorista: isWholesaleMode ? true : undefined,
           createdAt: new Date().toISOString()
         };
 
@@ -2951,11 +3071,20 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
     }
 
     const isPaid = order.tipo_confirmacion === 'comprobante_automatico';
+    const isWholesaleOrder = Boolean(order.es_mayorista);
 
-    let text = isPaid
-      ? `🏍️ *PEDIDO PAGADO: LO QUE LOS BIKERS QUIEREN*\n`
-      : `🏍️ *NUEVO PEDIDO (POR CONCRETAR): LO QUE LOS BIKERS QUIEREN*\n`;
-    text += `Ref: #${order.numero_pedido}\n\n`;
+    let text = isWholesaleOrder
+      ? (isPaid
+          ? `🏍️ *PEDIDO AL MAYOR (PAGADO): LO QUE LOS BIKERS QUIEREN*\n`
+          : `🏍️ *NUEVO PEDIDO AL MAYOR (POR CONCRETAR): LO QUE LOS BIKERS QUIEREN*\n`)
+      : (isPaid
+          ? `🏍️ *PEDIDO PAGADO: LO QUE LOS BIKERS QUIEREN*\n`
+          : `🏍️ *NUEVO PEDIDO (POR CONCRETAR): LO QUE LOS BIKERS QUIEREN*\n`);
+    text += `Ref: #${order.numero_pedido}\n`;
+    if (isWholesaleOrder) {
+      text += `🏷️ *Modalidad:* PEDIDO AL MAYOR (precios mayoristas aplicados)\n`;
+    }
+    text += `\n`;
     
     if (isPickupInStore) {
       text += `📦 *DATOS DE RETIRO*\n`;
@@ -2977,7 +3106,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
       text += `• *${agencyLabel}:* ${agencyAddress}\n\n`;
     }
 
-    text += `📦 *PRODUCTOS*\n`;
+    text += isWholesaleOrder ? `📦 *PRODUCTOS (PRECIOS AL MAYOR)*\n` : `📦 *PRODUCTOS*\n`;
     order.items.forEach((it) => {
       text += `• ${it.cantidad}x ${it.nombre} — $${it.precio_unitario.toFixed(2)}\n`;
     });
@@ -3047,6 +3176,22 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
           isHeaderVisible ? 'translate-y-0' : 'translate-y-0 md:-translate-y-full'
         }`}
       >
+        {/* CINTA DISCRETA SOLO EN MODO MAYORISTA */}
+        {isWholesaleMode && (
+          <div className="bg-amber-400 text-black px-3 sm:px-6 py-1 flex items-center justify-between gap-2 text-[10.5px] sm:text-xs font-semibold tracking-wide border-b border-amber-500/40">
+            <span className="truncate">
+              MODO MAYORISTA · Pedido mínimo: $30.00 USD
+            </span>
+            <button
+              type="button"
+              onClick={handleExitWholesaleMode}
+              className="px-2 py-0.5 rounded bg-black/15 hover:bg-black/25 text-black text-[10px] sm:text-[11px] font-semibold transition-colors cursor-pointer shrink-0"
+            >
+              Salir
+            </button>
+          </div>
+        )}
+
         {/* TOP ANNOUNCEMENT BAR (OCULTA EN MÓVIL ESTILO SHEIN, VISIBLE EN DESKTOP) */}
         <div className="hidden md:flex bg-[#000000] text-white px-3 sm:px-6 py-1.5 pt-[max(0.6rem,calc(env(safe-area-inset-top)+0.2rem))] text-[10px] sm:text-xs font-semibold tracking-wide flex-wrap items-center justify-between gap-2 border-b border-white/10">
           <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap custom-scrollbar">
@@ -3679,7 +3824,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
               const itemImages = getItemImages(item, activeVariant, !isSelectedByUser && Boolean(item.coverImage));
 
               const currentImageIndex = cardImageIndexMap[item.id] || 0;
-              const activePriceInfo = getProductPriceInfo(activeVariant);
+              const activePriceInfo = getProductPriceInfo(activeVariant, isWholesaleMode);
               const priceUSD = activePriceInfo.effectivePriceUSD;
               const priceBS = priceUSD * tasaBCV;
               const currentStock = activeVariant.stock_disponible ?? item.totalStock ?? 0;
@@ -3771,7 +3916,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                                         ? 'border-[#FF5200] ring-1 ring-[#FF5200]/40 scale-105 shadow-2xs z-10'
                                         : 'border-gray-200 opacity-80 hover:opacity-100 hover:border-gray-400'
                                     }`}
-                                    title={`${v.variante_nombre || (v.es_kit ? (item.kitName || 'Kit') : v.nombre)} - $${(v.precio_venta_ref || v.precio_mayor || 0).toFixed(2)} USD`}
+                                    title={`${v.variante_nombre || (v.es_kit ? (item.kitName || 'Kit') : v.nombre)} - $${getProductPriceInfo(v, isWholesaleMode).effectivePriceUSD.toFixed(2)} USD`}
                                   >
                                     {vImg ? (
                                       <img
@@ -4470,12 +4615,42 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                   </div>
                 </div>
 
-                <div className="space-y-2 pt-1 font-sans">
+                <div className="space-y-2.5 pt-1 font-sans">
+                  {/* Regla de Pedido Mínimo ($30.00 USD) exclusiva del Modo Mayorista */}
+                  {isWholesaleMode && (
+                    <div
+                      className={`rounded-lg border p-2.5 space-y-1.5 transition-colors ${
+                        isWholesaleMinimumMet
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-medium leading-snug">
+                        <span>
+                          {isWholesaleMinimumMet
+                            ? `✅ Mínimo al mayor alcanzado ($${WHOLESALE_MIN_USD.toFixed(2)} USD)`
+                            : `Te faltan $${wholesaleMissingUSD.toFixed(2)} para alcanzar el mínimo de $${WHOLESALE_MIN_USD.toFixed(2)} USD al mayor`}
+                        </span>
+                        <span className="font-mono text-[10px] shrink-0 opacity-80">
+                          {wholesaleProgressPct}%
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-black/10 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            isWholesaleMinimumMet ? 'bg-emerald-600' : 'bg-amber-500'
+                          }`}
+                          style={{ width: `${wholesaleProgressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   {/* Botón Principal (Fondo negro sólido, texto blanco, font-medium, rounded-lg) */}
                   <button
                     type="button"
                     onClick={handleProceedToCheckout}
-                    disabled={cartTotals.totalUnits === 0}
+                    disabled={cartTotals.totalUnits === 0 || (isWholesaleMode && !isWholesaleMinimumMet)}
                     className="w-full py-3.5 bg-[#000000] hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-medium text-sm rounded-lg flex items-center justify-center gap-2 shadow-md cursor-pointer active:scale-98 transition-all"
                   >
                     <span>Finalizar compra</span>
@@ -4533,13 +4708,20 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
                     </div>
                   )}
                   <div>
-                    <h3 className="font-medium text-sm sm:text-lg text-[#111111] leading-none">
-                      {checkoutStep === 0
-                        ? "Método de entrega"
-                        : checkoutStep === 1
-                        ? (metodoEntrega === 'retiro' ? "Datos de quien retira" : (getText('checkoutModalTitle') || "Datos de envío"))
-                        : "Método de pago"}
-                    </h3>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-medium text-sm sm:text-lg text-[#111111] leading-none">
+                        {checkoutStep === 0
+                          ? "Método de entrega"
+                          : checkoutStep === 1
+                          ? (metodoEntrega === 'retiro' ? "Datos de quien retira" : (getText('checkoutModalTitle') || "Datos de envío"))
+                          : "Método de pago"}
+                      </h3>
+                      {isWholesaleMode && (
+                        <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-neutral-900 text-amber-400 leading-none">
+                          PEDIDO AL MAYOR
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] sm:text-xs text-gray-500 font-normal mt-0.5 leading-none">
                       {checkoutStep === 0
                         ? "Elige la forma de entrega para continuar"
@@ -5768,6 +5950,14 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
 
             {/* Order Details Card */}
             <div className="bg-gray-50 border border-gray-200 rounded-2xl p-4 text-left space-y-2 text-xs">
+              {completedOrder.es_mayorista && (
+                <div className="flex justify-between items-center border-b border-gray-200 pb-2">
+                  <span className="text-[#555555] font-normal">Modalidad:</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-neutral-900 text-amber-400">
+                    PEDIDO AL MAYOR
+                  </span>
+                </div>
+              )}
               {completedOrder.cliente_nombre && completedOrder.cliente_nombre !== 'Cliente (Retiro en tienda)' && (
                 <div className="flex justify-between border-b border-gray-200 pb-2">
                   <span className="text-[#555555] font-normal">Cliente:</span>
@@ -5885,13 +6075,13 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
         const qvVariants: Producto[] = (parentCatalogItem 
           ? parentCatalogItem.variants 
           : (hasValidGroup 
-              ? sourceProducts.filter(p => isValidGroupId(p.grupo_id) && p.grupo_id === activeQV.grupo_id && (Number(p.stock_disponible) || 0) > 0).sort((a, b) => {
+              ? sourceProducts.filter(p => isValidGroupId(p.grupo_id) && p.grupo_id === activeQV.grupo_id && (Number(p.stock_disponible) || 0) > 0 && (!isWholesaleMode || isProductAvailableForWholesale(p))).sort((a, b) => {
                   if (a.es_principal_grupo && !b.es_principal_grupo) return -1;
                   if (!a.es_principal_grupo && b.es_principal_grupo) return 1;
                   return (a.variante_nombre || a.nombre).localeCompare(b.variante_nombre || b.nombre);
                 })
               : [activeQV])
-        ).filter(v => (Number(v.stock_disponible) || 0) > 0);
+        ).filter(v => (Number(v.stock_disponible) || 0) > 0 && (!isWholesaleMode || isProductAvailableForWholesale(v)));
 
         const qvImages = getItemImages(
           parentCatalogItem || {
@@ -5905,7 +6095,7 @@ export const BikerStore: React.FC<BikerStoreProps> = ({
           activeQV,
           !quickViewUserSelectedVariant && Boolean(parentCatalogItem?.coverImage)
         );
-        const activeQVPriceInfo = getProductPriceInfo(activeQV);
+        const activeQVPriceInfo = getProductPriceInfo(activeQV, isWholesaleMode);
         const qvPriceUSD = activeQVPriceInfo.effectivePriceUSD;
         const qvPriceBS = qvPriceUSD * tasaBCV;
         const qvInStock = (activeQV.stock_disponible || 0) > 0;

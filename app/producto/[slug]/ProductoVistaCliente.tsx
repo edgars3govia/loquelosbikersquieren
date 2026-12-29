@@ -28,6 +28,7 @@ import { ProductDetails, getProductBySlug } from '../../../src/services/products
 import { fetchTasaOficialBCV, getCachedTasaBCV, DEFAULT_TASA_FALLBACK } from '../../../src/lib/tasaService';
 import { formatVES } from '../../../src/utils/textUtils';
 import { slugify } from '../../../src/utils/slugHelper';
+import { WHOLESALE_MIN_USD, WHOLESALE_STORAGE_KEY } from '../../../src/utils/priceHelper';
 
 interface ProductoVistaClienteProps {
   slug: string;
@@ -46,6 +47,38 @@ export default function ProductoVistaCliente({ slug, initialProduct }: ProductoV
     const cached = getCachedTasaBCV();
     return cached > 1 ? cached : DEFAULT_TASA_FALLBACK;
   });
+  const [isWholesaleMode, setIsWholesaleMode] = useState<boolean>(false);
+
+  // Detectar y sincronizar Modo Mayorista desde URL (?mayor=1) o sessionStorage
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const hasMayorParam = params.get('mayor') === '1';
+      if (hasMayorParam) {
+        sessionStorage.setItem(WHOLESALE_STORAGE_KEY, '1');
+        setIsWholesaleMode(true);
+      } else if (sessionStorage.getItem(WHOLESALE_STORAGE_KEY) === '1') {
+        setIsWholesaleMode(true);
+      }
+    } catch {
+      // Ignorar errores de sessionStorage
+    }
+  }, []);
+
+  const handleExitWholesaleMode = () => {
+    setIsWholesaleMode(false);
+    try {
+      sessionStorage.removeItem(WHOLESALE_STORAGE_KEY);
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('mayor')) {
+        url.searchParams.delete('mayor');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    } catch {
+      // Ignorar errores de navegación
+    }
+  };
 
   // Hibridación a prueba de fallos: Si el servidor no cargó el producto (initialProduct es null),
   // se realiza la consulta directamente desde el cliente en el navegador
@@ -173,8 +206,9 @@ export default function ProductoVistaCliente({ slug, initialProduct }: ProductoV
         const newQty = (item.quantity || 1) + quantity;
         currentCart[existingIndex] = {
           ...item,
+          precio_unitario: priceUSD,
           quantity: newQty,
-          subtotal: Number((item.precio_unitario * newQty).toFixed(2)),
+          subtotal: Number((priceUSD * newQty).toFixed(2)),
         };
       } else {
         currentCart.push({
@@ -203,10 +237,16 @@ export default function ProductoVistaCliente({ slug, initialProduct }: ProductoV
     if (!product) return;
     const phone = '584128276786';
     const currentUrl = typeof window !== 'undefined' ? window.location.href : `https://www.loquelosbikersquieren.com/producto/${slug}`;
-    const totalUSD = (product.precioVentaUSD * quantity).toFixed(2);
-    const totalBS = formatVES(product.precioVentaUSD * quantity * tasaBCV);
+    const activeUnitPrice = isWholesaleMode && product.precioMayorUSD > 0 ? product.precioMayorUSD : priceUSD;
+    const totalUSD = (activeUnitPrice * quantity).toFixed(2);
+    const totalBS = formatVES(activeUnitPrice * quantity * tasaBCV);
 
-    const message = `🏍️ *HOLA! ESTOY INTERESADO EN ESTE ACCESORIO*\n` +
+    const headerLine = isWholesaleMode
+      ? `📦 *PEDIDO AL MAYOR - CONSULTA DE PRODUCTO*`
+      : `🏍️ *HOLA! ESTOY INTERESADO EN ESTE ACCESORIO*`;
+
+    const message = `${headerLine}\n` +
+      (isWholesaleMode ? `🏷️ *Modalidad:* MAYORISTA (Precios al mayor · Mínimo $${WHOLESALE_MIN_USD.toFixed(2)} USD)\n` : '') +
       `📦 *Producto:* ${product.nombre}\n` +
       `🔢 *Cantidad:* ${quantity} unidad(es)\n` +
       `💵 *Total USD:* $${totalUSD}\n` +
@@ -300,12 +340,14 @@ export default function ProductoVistaCliente({ slug, initialProduct }: ProductoV
     );
   }
 
-  // Cálculos de precios en USD y Bolívares con soporte para oferta activa
+  // Cálculos de precios en USD y Bolívares con soporte para oferta activa y Modo Mayorista
   const rawProduct = product.raw;
+  const rawWholesale = Number(product.precioMayorUSD ?? rawProduct?.precio_mayor ?? 0);
   const rawOffer = Number(product.precioOfertaUSD ?? rawProduct?.precio_oferta_usd ?? 0);
   const rawOriginal = Number(product.precioVentaUSD ?? rawProduct?.precio_venta_ref ?? 0);
-  const hasOffer = rawOffer > 0 && rawOffer < rawOriginal;
-  const effectivePriceUSD = hasOffer ? rawOffer : rawOriginal;
+  const wholesaleEligible = isWholesaleMode && rawProduct?.aplica_mayor !== false && rawWholesale > 0;
+  const hasOffer = !wholesaleEligible && rawOffer > 0 && rawOffer < rawOriginal;
+  const effectivePriceUSD = wholesaleEligible ? rawWholesale : (hasOffer ? rawOffer : rawOriginal);
   const discountPercentage = hasOffer
     ? (Number(product.descuentoPorcentaje ?? rawProduct?.descuento_porcentaje) || Math.round(((rawOriginal - rawOffer) / rawOriginal) * 100))
     : 0;
@@ -319,6 +361,24 @@ export default function ProductoVistaCliente({ slug, initialProduct }: ProductoV
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col selection:bg-amber-500 selection:text-black">
+      {/* Cinta discreta exclusiva del Modo Mayorista */}
+      {isWholesaleMode && (
+        <div className="bg-neutral-900 text-neutral-100 border-b border-neutral-800 px-3 py-1.5 text-[11px] sm:text-xs">
+          <div className="max-w-6xl mx-auto flex items-center justify-center gap-2.5 flex-wrap text-center">
+            <span className="font-medium tracking-wide">
+              MODO MAYORISTA · Pedido mínimo: ${WHOLESALE_MIN_USD.toFixed(2)} USD
+            </span>
+            <button
+              type="button"
+              onClick={handleExitWholesaleMode}
+              className="px-2 py-0.5 rounded border border-neutral-600 hover:border-neutral-400 text-[10px] sm:text-[11px] font-medium text-neutral-200 hover:text-white transition-colors cursor-pointer"
+            >
+              Salir
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Header Superior Limpio y Funcional */}
       <header className="border-b border-zinc-800 bg-zinc-950/95 backdrop-blur sticky top-0 z-40">
         <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">

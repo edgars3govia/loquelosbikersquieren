@@ -25,6 +25,7 @@ export interface Producto {
   descuento_porcentaje?: number;
   precio_mayor?: number;
   precio_gran_mayor?: number;
+  aplica_mayor?: boolean;
   ml_precio_sugerido?: number;
   link_1688?: string;
   imagen_url?: string; // Enlace original de la foto/imagen del producto
@@ -223,6 +224,7 @@ export interface PedidoTienda {
   descontado_inventario?: boolean;
   incomeTransactionId?: string;
   confirmedAt?: string;
+  es_mayorista?: boolean;
 }
 
 export interface StoreCustomTexts {
